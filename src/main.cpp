@@ -1,187 +1,134 @@
-#include <Arduino.h>
-
-enum class TrafficState
-{
-    MovementAllowed,
-    MovementEnding,
-    ClearIntersection,
-    Stop,
-    PrepareToMove
-};
-
-enum class LedMode
-{
-    Off,
-    On,
-    Blinking
-};
+#include <stdio.h>
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
+#include "esp_adc/adc_cali.h"
+#include "esp_adc/adc_cali_scheme.h"
+#include "esp_adc/adc_oneshot.h"
+#include "driver/gpio.h"
 
 struct Config
 {
-    static constexpr uint8_t GREEN_LED_PIN = 9;
-    static constexpr uint8_t YELLOW_LED_PIN = 8;
-    static constexpr uint8_t RED_LED_PIN = 16;
+    static constexpr gpio_num_t LED_OUT = GPIO_NUM_16;
 
-    static constexpr unsigned long MOVEMENT_ALLOWED_TIME_MS = 5000;
-    static constexpr unsigned long MOVEMENT_ENDING_TIME_MS = 3000;
-    static constexpr unsigned long CLEAR_INTERSECTION_TIME_MS = 2000;
-    static constexpr unsigned long STOP_TIME_MS = 5000;
-    static constexpr unsigned long PREPARE_TO_MOVE_TIME_MS = 2000;
+    static constexpr adc_unit_t ADC_UNIT = ADC_UNIT_1;
+    static constexpr adc_channel_t ADC_CHANNEL = ADC_CHANNEL_3; // GPIO4
+    static constexpr adc_bitwidth_t ADC_BITWIDTH = ADC_BITWIDTH_DEFAULT;
+    static constexpr adc_atten_t ADC_ATTENUATION = ADC_ATTEN_DB_12;
 
-    static constexpr unsigned long BLINK_DELAY_MS = 500;
+    static constexpr int ADC_AVERAGE_COUNT = 10;
+
+    static constexpr int LED_ON_THRESHOLD_MV = 1800;
+    static constexpr int LED_OFF_THRESHOLD_MV = 2000;
+
+    static constexpr unsigned long MEASUREMENT_INTERVAL_MS = 100;
 };
 
-unsigned long getStateDurationMs(TrafficState state)
+extern "C" void app_main()
 {
-    switch (state)
+    esp_err_t err = ESP_OK;
+
+    adc_oneshot_unit_handle_t adc_handle;
+    adc_oneshot_unit_init_cfg_t adc_unit_config = {};
+    adc_unit_config.unit_id = Config::ADC_UNIT;
+
+    err = adc_oneshot_new_unit(&adc_unit_config, &adc_handle);
+    if (err != ESP_OK)
     {
-    case TrafficState::MovementAllowed:
-        return Config::MOVEMENT_ALLOWED_TIME_MS;
-
-    case TrafficState::MovementEnding:
-        return Config::MOVEMENT_ENDING_TIME_MS;
-
-    case TrafficState::ClearIntersection:
-        return Config::CLEAR_INTERSECTION_TIME_MS;
-
-    case TrafficState::Stop:
-        return Config::STOP_TIME_MS;
-
-    case TrafficState::PrepareToMove:
-        return Config::PREPARE_TO_MOVE_TIME_MS;
-    }
-
-    return 0;
-}
-
-class Led
-{
-public:
-    Led(uint8_t pin) : pin(pin)
-    {
-    }
-
-    void init()
-    {
-        pinMode(pin, OUTPUT);
-        digitalWrite(pin, LOW);
-    }
-
-    void set(LedMode newMode)
-    {
-        mode = newMode;
-
-        if (mode == LedMode::On)
-        {
-            digitalWrite(pin, HIGH);
-        }
-        else if (mode == LedMode::Off)
-        {
-            digitalWrite(pin, LOW);
-        }
-        else if (mode == LedMode::Blinking)
-        {
-            lastBlinkTime = millis();
-        }
-    }
-
-    void update()
-    {
-        if (mode != LedMode::Blinking)
-        {
-            return;
-        }
-
-        unsigned long currentTime = millis();
-
-        if (currentTime - lastBlinkTime >= Config::BLINK_DELAY_MS)
-        {
-            lastBlinkTime = currentTime;
-            digitalWrite(pin, !digitalRead(pin));
-        }
-    }
-
-private:
-    uint8_t pin;
-    LedMode mode = LedMode::Off;
-    unsigned long lastBlinkTime = 0;
-};
-
-Led greenLed(Config::GREEN_LED_PIN);
-Led yellowLed(Config::YELLOW_LED_PIN);
-Led redLed(Config::RED_LED_PIN);
-
-TrafficState trafficState = TrafficState::MovementAllowed;
-unsigned long stateStartTime = 0;
-
-void setup()
-{
-    Serial.begin(115200);
-
-    greenLed.init();
-    yellowLed.init();
-    redLed.init();
-
-    greenLed.set(LedMode::On);
-
-    stateStartTime = millis();
-}
-
-void loop()
-{
-    greenLed.update();
-    yellowLed.update();
-    redLed.update();
-
-    unsigned long currentTime = millis();
-
-    if (currentTime - stateStartTime < getStateDurationMs(trafficState))
-    {
+        printf("Failed to initialize ADC, err = %d\n", err);
         return;
     }
 
-    stateStartTime = currentTime;
+    adc_oneshot_chan_cfg_t adc_channel_config = {};
+    adc_channel_config.bitwidth = Config::ADC_BITWIDTH;
+    adc_channel_config.atten = Config::ADC_ATTENUATION;
 
-    switch (trafficState)
+    err = adc_oneshot_config_channel(
+        adc_handle, Config::ADC_CHANNEL, &adc_channel_config
+    );
+
+    if (err != ESP_OK)
     {
-    case TrafficState::MovementAllowed:
-        trafficState = TrafficState::MovementEnding;
+        printf("Failed to configure ADC channel, err = %d\n", err);
+        return;
+    }
 
-        greenLed.set(LedMode::Blinking);
-        Serial.println("MovementEnding");
-        break;
+    adc_cali_handle_t calibration_handle = nullptr;
+    adc_cali_curve_fitting_config_t calibration_config = {};
 
-    case TrafficState::MovementEnding:
-        trafficState = TrafficState::ClearIntersection;
+    calibration_config.unit_id = Config::ADC_UNIT;
+    calibration_config.chan = Config::ADC_CHANNEL;
+    calibration_config.atten = Config::ADC_ATTENUATION;
+    calibration_config.bitwidth = Config::ADC_BITWIDTH;
 
-        greenLed.set(LedMode::Off);
-        yellowLed.set(LedMode::On);
-        Serial.println("ClearIntersection");
-        break;
+    adc_cali_create_scheme_curve_fitting(
+        &calibration_config, &calibration_handle
+    );
 
-    case TrafficState::ClearIntersection:
-        trafficState = TrafficState::Stop;
+    gpio_config_t gpio_led_conf = {};
+    gpio_led_conf.pin_bit_mask = 1ULL << Config::LED_OUT;
+    gpio_led_conf.mode = GPIO_MODE_OUTPUT;
+    gpio_led_conf.pull_up_en = GPIO_PULLUP_DISABLE;
+    gpio_led_conf.pull_down_en = GPIO_PULLDOWN_DISABLE;
+    gpio_led_conf.intr_type = GPIO_INTR_DISABLE;
 
-        yellowLed.set(LedMode::Off);
-        redLed.set(LedMode::On);
-        Serial.println("Stop");
-        break;
+    gpio_config(&gpio_led_conf);
+    gpio_set_level(Config::LED_OUT, 0);
 
-    case TrafficState::Stop:
-        trafficState = TrafficState::PrepareToMove;
+    while (1)
+    {
+        static bool led_state = false;
 
-        redLed.set(LedMode::On);
-        yellowLed.set(LedMode::On);
-        Serial.println("PrepareToMove");
-        break;
+        int adc_raw = 0;
+        int voltage_mv = 0;
 
-    case TrafficState::PrepareToMove:
-        trafficState = TrafficState::MovementAllowed;
+        err = adc_oneshot_read(
+            adc_handle, Config::ADC_CHANNEL, &adc_raw
+        );
 
-        redLed.set(LedMode::Off);
-        yellowLed.set(LedMode::Off);
-        greenLed.set(LedMode::On);
-        Serial.println("MovementAllowed");
-        break;
+        if (err == ESP_OK)
+        {
+            adc_cali_raw_to_voltage(
+                calibration_handle, adc_raw, &voltage_mv
+            );
+
+            // Simple Moving Average
+            static int measurements[Config::ADC_AVERAGE_COUNT] = {};
+            static int index = 0;
+            static int count = 0;
+            static int sum = 0;
+
+            sum -= measurements[index];
+            measurements[index] = voltage_mv;
+            sum += measurements[index];
+
+            index = (index + 1) % Config::ADC_AVERAGE_COUNT;
+
+            if (count < Config::ADC_AVERAGE_COUNT)
+                count++;
+
+            int average = sum / count;
+
+            // Hysteresis
+            if (average > Config::LED_OFF_THRESHOLD_MV)
+                led_state = false;
+            else if (average < Config::LED_ON_THRESHOLD_MV)
+                led_state = true;
+
+            printf(
+                "ADC GPIO4: raw=%d, voltage=%d mV, average=%d mV, LED=%s\n",
+                adc_raw,
+                voltage_mv,
+                average,
+                led_state ? "ON" : "OFF"
+            );
+        }
+        else
+        {
+            printf("Failed to read ADC, err = %d\n", err);
+        }
+
+        gpio_set_level(Config::LED_OUT, led_state);
+
+        vTaskDelay(pdMS_TO_TICKS(Config::MEASUREMENT_INTERVAL_MS));
     }
 }
