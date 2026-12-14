@@ -1,121 +1,101 @@
 #include <stdio.h>
+#include <algorithm>
 
 #include "driver/gpio.h"
-#include "esp_timer.h"
 #include "esp_err.h"
 #include "esp_log.h"
-#include "notes.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
 #include "pwm.h"
-// #include "sine.h"
+#include "servo.h"
+#include "adc.h"
+
+
+#define SERVO_GPIO GPIO_NUM_15
+#define SERVO_INITIAL_ANGLE 0
+
+#define SERVO_MIN_ANGLE 0
+#define SERVO_MAX_ANGLE 180
+#define POT_ACTIVE_RANGE_MV 2155
+#define POT_MAX_MV 3155
+
+constexpr int POT_OFFSET_MV = (POT_MAX_MV - POT_ACTIVE_RANGE_MV)/2;
 
 static const char *TAG = "main";
-static constexpr uint32_t TICK_MS = 50;
-static constexpr uint32_t DUTY_CYCLE = 50;
-
-struct Note
-{
-    uint32_t frequency_hz;
-    uint32_t duration_ms;
-};
-
-static constexpr Note melody[] = { // Jingle Bells
-    {NOTE_E4, 250},
-    {NOTE_PAUSE, 50},
-    {NOTE_E4, 250},
-    {NOTE_PAUSE, 50},
-    {NOTE_E4, 500},
-    {NOTE_PAUSE, 100},
-
-    {NOTE_E4, 250},
-    {NOTE_PAUSE, 50},
-    {NOTE_E4, 250},
-    {NOTE_PAUSE, 50},
-    {NOTE_E4, 500},
-    {NOTE_PAUSE, 100},
-
-    {NOTE_E4, 250},
-    {NOTE_G4, 250},
-    {NOTE_C4, 250},
-    {NOTE_D4, 250},
-    {NOTE_E4, 1000},
-    {NOTE_PAUSE, 500}
-};
-
-struct PlayerState
-{
-    size_t note_index;
-    uint32_t elapsed_ms;
-    bool playing;
-    pwm_t *pwm;
-};
-
-static void player_timer_callback(void *arg)
-{
-    PlayerState *player = static_cast<PlayerState *>(arg);
-    if (player == nullptr)
-    {
-        return;
-    }
-    if (player->playing)
-    {
-        player->elapsed_ms += TICK_MS;
-        if (player->elapsed_ms >= melody[player->note_index].duration_ms)
-        {
-            player->note_index = (player->note_index + 1) % (sizeof(melody) / sizeof(melody[0]));
-            player->elapsed_ms = 0;
-            if (melody[player->note_index].frequency_hz == NOTE_PAUSE)
-            {
-                pwm_set_percent(player->pwm, 0);
-            }
-            else
-            {
-                pwm_set_frequency(player->pwm, melody[player->note_index].frequency_hz);
-                pwm_set_percent(player->pwm, DUTY_CYCLE);
-            }
-        }
-    }
-}
 
 extern "C" void app_main(void)
 {
+    esp_err_t last_error = ESP_OK;
 
-    // 1. Конфігурація PWM для бузера/динаміка
-    static pwm_t buzzer_pwm = {};
-    static pwm_config_t buzzer_cfg = {
-        .gpio = GPIO_NUM_15,
+    // 1. Конфігурація PWM для SG90
+    pwm_t servo_pwm = {};
+    pwm_config_t servo_cfg = {
+        .gpio = SERVO_GPIO,
         .channel = LEDC_CHANNEL_0,
         .timer = LEDC_TIMER_0,
-        .frequency_hz = 440,
-        .resolution = LEDC_TIMER_12_BIT,
+        .frequency_hz = SERVO_FREQUENCY_HZ,
+        .resolution = LEDC_TIMER_14_BIT,
         .duty = 0,
         .inverted = false};
 
-    esp_err_t ret = pwm_init(&buzzer_pwm, &buzzer_cfg);
+    esp_err_t ret = pwm_init(&servo_pwm, &servo_cfg);
     if (ret != ESP_OK)
     {
         ESP_LOGE(TAG, "pwm_init failed: %s", esp_err_to_name(ret));
         return;
     }
 
-    static PlayerState player = {0, 0, true, &buzzer_pwm};
-    if (melody[player.note_index].frequency_hz == NOTE_PAUSE)
+    // 1.1. Ініціалізація ADC для потенціометра
+    adc_oneshot_ctx_t adc = {};
+    ESP_ERROR_CHECK(adc_oneshot_init(&adc, ADC_UNIT_1, ADC_RTC_CLK_SRC_DEFAULT, ADC_ULP_MODE_DISABLE));
+    ESP_ERROR_CHECK(adc_oneshot_config(&adc, ADC_CHANNEL_3, ADC_ATTEN_DB_12, ADC_BITWIDTH_DEFAULT, true));
+
+    // 2. Ініціалізація сервомотора
+    servo_t servo = {};
+    ret = servo_init(&servo, &servo_pwm);
+    if (ret != ESP_OK)
     {
-        pwm_set_percent(player.pwm, 0);
+        last_error = ret;
+        ESP_LOGE(TAG, "servo_init failed: %s", esp_err_to_name(ret));
+        pwm_deinit(&servo_pwm);
     }
     else
     {
-        pwm_set_frequency(player.pwm, melody[player.note_index].frequency_hz);
-        pwm_set_percent(player.pwm, DUTY_CYCLE);
+        // Початкове положення сервомотора.;
+        ret = servo_set_angle(&servo, SERVO_INITIAL_ANGLE);
+        if (ret != ESP_OK)
+        {
+            last_error = ret;
+            ESP_LOGE(TAG, "servo_set_angle failed: %s", esp_err_to_name(ret));
+        }
     }
 
-    esp_timer_create_args_t timer_args = {};
-    timer_args.callback = player_timer_callback;
-    timer_args.arg = &player;
-    timer_args.dispatch_method = ESP_TIMER_TASK;
-    timer_args.name = "player";
+    while (1)
+    {
+        int adc_val = 0;
+        ESP_ERROR_CHECK(adc_oneshot_read_voltage(&adc, ADC_CHANNEL_3, &adc_val));
+        int mapped_angle = ((adc_val - POT_OFFSET_MV) * SERVO_MAX_ANGLE) / POT_ACTIVE_RANGE_MV;
+        mapped_angle = std::clamp(mapped_angle, SERVO_MIN_ANGLE, SERVO_MAX_ANGLE);
+        printf("ADC value: %d, Mapped angle: %d\n", adc_val, mapped_angle);
 
-    esp_timer_handle_t player_timer;
-    ESP_ERROR_CHECK(esp_timer_create(&timer_args, &player_timer));
-    ESP_ERROR_CHECK(esp_timer_start_periodic(player_timer, TICK_MS * 1000));
+        if (last_error != ESP_OK)
+        {
+            printf("Last init error: %s\n", esp_err_to_name(last_error));
+        }
+        else
+        {
+            ret = servo_set_angle(&servo, mapped_angle);
+            if (ret != ESP_OK)
+            {
+                last_error = ret;
+                ESP_LOGE(TAG, "servo_set_angle failed: %s", esp_err_to_name(ret));
+            }
+            else
+            {
+                printf("Servo angle: %d degrees\n", mapped_angle);
+            }
+        }
 
+        vTaskDelay(pdMS_TO_TICKS(100));
+    }
 }
