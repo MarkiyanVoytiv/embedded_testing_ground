@@ -15,6 +15,7 @@
 #define BUZZER_GPIO GPIO_NUM_8
 
 #define ENCODER_DEBOUNCE_NS 1000
+#define BUTTON_LONG_PRESS_MS 1000
 #define PULSES_PER_TICK 4
 #define SERVO_SLOW_STEP_DEGREES 5
 #define SERVO_STEP_DEGREES 10
@@ -67,6 +68,8 @@ extern "C" void app_main(void)
     ESP_ERROR_CHECK(pwm_init(&buzzer_pwm, &buzzer_cfg));
 
     bool last_button_pressed = false;
+    TickType_t button_press_time = 0;
+    bool long_press_handled = false;
     int32_t last_tick_pulses = 0;
     int32_t servo_angle = SERVO_INITIAL_ANGLE;
     int32_t step_degrees = SERVO_STEP_DEGREES;
@@ -125,13 +128,29 @@ extern "C" void app_main(void)
         {
             if (button_pressed)
             {
-                if (step_degrees == SERVO_STEP_DEGREES)
-                    step_degrees = SERVO_SLOW_STEP_DEGREES;
-                else
-                    step_degrees = SERVO_STEP_DEGREES;
-                ESP_LOGI(TAG, "Button pressed. Current servo step: %ld", step_degrees);
+                button_press_time = xTaskGetTickCount();
+                long_press_handled = false;
+            }
+            else
+            {
+                if (!long_press_handled)
+                {
+                    if (step_degrees == SERVO_STEP_DEGREES)
+                        step_degrees = SERVO_SLOW_STEP_DEGREES;
+                    else
+                        step_degrees = SERVO_STEP_DEGREES;
+                    ESP_LOGI(TAG, "Short press. Current servo step: %ld", step_degrees);
+                }
             }
             last_button_pressed = button_pressed;
+        }
+
+        if (button_pressed && !long_press_handled && (xTaskGetTickCount() - button_press_time >= pdMS_TO_TICKS(BUTTON_LONG_PRESS_MS)))
+        {
+            long_press_handled = true;
+            ESP_LOGI(TAG, "Long press. Centering servo");
+            servo_angle = SERVO_INITIAL_ANGLE;
+            ESP_ERROR_CHECK(servo_set_angle(&servo, servo_angle));
         }
 
         vTaskDelay(pdMS_TO_TICKS(10));
